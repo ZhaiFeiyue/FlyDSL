@@ -645,6 +645,21 @@ def compile_mixed_moe_gemm1(
                 # Gate expert offset: first inter_dim rows of each expert's 2*inter_dim block
                 expert_off_idx = expert_idx * arith.constant(2 * inter_dim, index=True)
 
+                # --- >4GB weight-offset overflow fix ---
+                # w1 is loaded via buffer_load whose hardware voffset is 32-bit; a single
+                # buffer resource over the whole w1 wraps once w1 > 2^32 bytes (K2.6 tp1:
+                # 385 x 2*2048 x 7168 fp4 = 5.6GB) -> high-index experts load wrong weights.
+                # Re-base the resource per-expert (64-bit base offset) and use expert-relative
+                # rows so the per-load 32-bit offset only ever spans one expert.
+                per_expert_w_bytes = (2 * inter_dim * model_dim * b_elem_bytes) // pack_K
+                expert_byte_off = expert_idx * arith.constant(per_expert_w_bytes, index=True)
+                w_rsrc_e = buffer_ops.create_buffer_resource(
+                    arg_w,
+                    max_size=False,
+                    num_records_bytes=per_expert_w_bytes,
+                    base_byte_offset=expert_byte_off,
+                )
+
                 # X loading -- KEY DIFFERENCE from stage2: X row = token_id only
                 x_load_bytes = 16
                 num_x_loads = bytes_per_thread_x // x_load_bytes
@@ -747,8 +762,8 @@ def compile_mixed_moe_gemm1(
                         col_g_list.append(col_g)
 
                     global_n = by_n + n_tile_base + c_offset + lane_mod_16
-                    # Gate/interleave: rows [expert_off, expert_off + 2*inter_dim)
-                    gate_row_w = expert_off_idx + global_n
+                    # Expert-relative row (w_rsrc_e re-based to this expert's start).
+                    gate_row_w = global_n
                     gate_coord = idx2crd(fx.Int32(gate_row_w), layout_n_blk_intra)
                     gate_n_blk_list.append(layout_get(gate_coord, 0))
                     gate_n_intra_list.append(layout_get(gate_coord, 1))
@@ -790,7 +805,7 @@ def compile_mixed_moe_gemm1(
                     b16 = _buffer_load_vec(
                         buffer_ops,
                         vector,
-                        w_rsrc,
+                        w_rsrc_e,
                         idx_pack,
                         elem_type=_w_elem_type(),
                         vec_elems=vec_elems,

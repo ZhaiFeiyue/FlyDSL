@@ -2377,6 +2377,77 @@ def test_moe_stage2_standalone(
     )
 
 
+@pytest.mark.large_shape
+@pytest.mark.skipif("gfx95" not in ARCH, reason="a4w4 MXFP4 requires gfx950+")
+def test_moe_gemm1_a4w4_weight_offset_over_4gb(monkeypatch):
+    """Regression: a4w4 gemm1 weight offset must not overflow 32-bit when w1 > 4GB.
+
+    experts=320, inter=2048, model=7168 -> w1 = 320*(2*2048)*7168*0.5B = 4.7 GB > 2**32.
+
+    w1 is read with buffer_load, whose hardware voffset is 32-bit. A single buffer
+    resource spanning the whole w1 wraps once the byte offset passes 2**32, so
+    high-index experts (>4GB into w1) load the wrong weights -> garbage output
+    (L2 rel_err ~0.45). The per-expert i64 re-based buffer resource keeps every
+    32-bit offset within a single expert and fixes it (rel_err ~0):
+
+        pristine kernel: E=256 rel_err 0.0002 | E=320 rel_err 0.4530  (FAIL)
+        fixed kernel:    E=256 rel_err 0.0002 | E=320 rel_err 0.0002  (PASS)
+
+    Notes:
+    - out_dtype MUST be f16 for the a4w4 kernel (bf16 output is unsupported and
+      yields garbage), and tile_m must be a multiple of 32.
+    - Tame data (randn/10) keeps the torch reference well conditioned so a correct
+      kernel matches it to ~0 while the overflow does not; the default fp4 tolerance
+      (logits_diff_threshold=1) targets quant noise and is far too loose to catch a
+      wrong-weight bug, so tighten it to 0.05 here.
+    - The per-1x32 fp4 quant is chunked over experts purely to keep peak host/device
+      memory bounded at this >4GB weight size; it does not affect results.
+    """
+    import sys
+
+    _mod = sys.modules[__name__]
+
+    # The default fp4 verify (checkAllclose early-return at atol/rtol=0.5, then
+    # logits_diff_threshold=1) is far too loose to catch a wrong-weight bug: only the
+    # ~15% of rows routed to >4GB experts are corrupted, which slips under both gates.
+    # Replace it with a strict global L2 rel_err check: the reference uses the same
+    # quantized weights, so a correct kernel matches to ~0 (0.0002) while the overflow
+    # is ~0.45.
+    def _strict_verify(out, ref, **kw):
+        rel = ((out.float() - ref.float()).norm() / (ref.float().norm() + 1e-9)).item()
+        print(f"[REPRO] L2 rel_err = {rel:.4f} (threshold 0.05)")
+        return rel < 0.05
+
+    monkeypatch.setattr(_mod, "verify_output", _strict_verify)
+
+    # Chunk the fp4 quant over rows so the >4GB weight does not blow up peak memory.
+    _orig_quant = _mod._per_1x32_fp4_quant
+
+    def _chunked_quant(x, _chunk=4096):
+        if x.dim() == 2 and x.shape[0] > _chunk:
+            qs, ss = [], []
+            for i in range(0, x.shape[0], _chunk):
+                q, s = _orig_quant(x[i : i + _chunk].contiguous())
+                qs.append(q)
+                ss.append(s)
+            return torch.cat(qs, 0), torch.cat(ss, 0)
+        return _orig_quant(x)
+
+    monkeypatch.setattr(_mod, "_per_1x32_fp4_quant", _chunked_quant)
+
+    E, inter, model, tok, topk = 320, 2048, 7168, 512, 8
+    torch.manual_seed(0)
+    x = torch.randn((tok, model), device="cuda", dtype=torch.float32) / 10
+    w1 = torch.randn((E, 2 * inter, model), device="cuda", dtype=torch.float32) / 10
+    w2 = torch.randn((E, model, inter), device="cuda", dtype=torch.float32) / 10
+    run_moe_stage1(
+        tokens=tok, model_dim=model, inter_dim=inter, experts=E, topk=topk,
+        tile_m=64, tile_n=128, tile_k=256, doweight_stage1=False,
+        in_dtype="fp4", out_dtype="f16", skip_ref=False, num_iters=2, num_warmup=1,
+        x_fp32_in=x, w1_fp32_in=w1, w2_fp32_in=w2,
+    )
+
+
 if __name__ == "__main__":
     torch.set_default_device("cuda")
 
